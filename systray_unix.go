@@ -164,6 +164,10 @@ func (item *MenuItem) SetTemplateIcon(templateIconBytes []byte, regularIconBytes
 func SetRemovalAllowed(allowed bool) {
 }
 
+// SetSearchable is only supported on macOS with Run.
+func (item *MenuItem) SetSearchable(enabled bool) {
+}
+
 func setInternalLoop(_ bool) {
 	// nothing to action on Linux
 }

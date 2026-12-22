@@ -98,6 +98,126 @@ withShortcutMods: (unsigned int)theShortcutMods
 @end
 
 
+@interface SystrayMenuItem : NSMenuItem <NSMenuDelegate>
+@property (nonatomic) BOOL searchable;
+@property (nonatomic) BOOL hiddenByApp;
+- (void)updateVisibility;
+- (BOOL)handleSearchKey:(NSEvent *)event;
+@end
+
+// AppKit tracks menus in a nested event loop that bypasses local event monitors.
+// Only the innermost open submenu may consume typing.
+static __weak SystrayMenuItem *activeSubmenu;
+
+@implementation SystrayMenuItem {
+  NSString *query;
+  NSMenuItem *filterRow;
+  uintptr_t filter;
+  BOOL pendingReset;
+}
+
+- (void)dealloc {
+  if (filter) systray_release_filter(filter);
+}
+
+- (void)menuWillOpen:(NSMenu *)menu {
+  activeSubmenu = self;
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+  if (activeSubmenu == self) activeSubmenu = (SystrayMenuItem *)self.parentItem;
+  if (!query.length) return;
+  // AppKit forbids changing items in menuDidClose:. The main dispatch queue
+  // can stay blocked until the whole tray closes, so run in tracking mode too.
+  pendingReset = YES;
+  [NSRunLoop.mainRunLoop performInModes:@[NSEventTrackingRunLoopMode, NSDefaultRunLoopMode] block:^{
+    if (self->pendingReset) [self applyQuery:@""];
+  }];
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+  if (self.searchable && !filterRow) {
+    filterRow = [[NSMenuItem alloc] initWithTitle:@"Type to filter" action:nil keyEquivalent:@""];
+    filterRow.enabled = NO;
+    [menu insertItem:filterRow atIndex:0];
+  }
+  if (pendingReset) [self applyQuery:@""];
+}
+
+- (void)setSearchable:(BOOL)enabled {
+  _searchable = enabled;
+  if (!enabled && filterRow) {
+    if (query.length) [self applyQuery:@""];
+    [self.submenu removeItem:filterRow];
+    filterRow = nil;
+  }
+}
+
+- (BOOL)matchesTitle:(NSString *)title {
+  return !query.length || (filter && systray_filter_matches(filter, (char *)title.UTF8String));
+}
+
+- (void)updateVisibility {
+  SystrayMenuItem *parent = (SystrayMenuItem *)self.parentItem;
+  self.hidden = self.hiddenByApp || (parent && ![parent matchesTitle:self.title]);
+}
+
+- (void)applyQuery:(NSString *)text {
+  pendingReset = NO;
+  query = text;
+  if (filter) systray_release_filter(filter);
+  filter = text.length ? systray_compile_filter((char *)text.UTF8String) : 0;
+  filterRow.title = text.length ? [(filter ? @"Filter: " : @"Invalid regex: ") stringByAppendingString:text]
+                                : @"Type to filter";
+  for (NSMenuItem *item in self.submenu.itemArray) {
+    if (item == filterRow) continue;
+    if (item.isSeparatorItem) {
+      item.hidden = text.length > 0;
+    } else {
+      [(SystrayMenuItem *)item updateVisibility];
+    }
+  }
+}
+
+- (BOOL)handleSearchKey:(NSEvent *)event {
+  if (!self.searchable || (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) return NO;
+  NSString *chars = event.characters;
+  if (!chars.length) return NO;
+  unichar key = [chars characterAtIndex:0];
+  // AppKit can keep a filtered-out item highlighted until the next arrow key.
+  if (key == NSCarriageReturnCharacter || key == NSEnterCharacter || key == NSNewlineCharacter) {
+    return self.submenu.highlightedItem.hidden;
+  }
+  if (key == 0x1b) {
+    if (!query.length) return NO;
+    [self applyQuery:@""];
+  } else if (key == NSDeleteCharacter || key == NSBackspaceCharacter) {
+    if (!query.length) return NO;
+    NSRange last = [query rangeOfComposedCharacterSequenceAtIndex:query.length - 1];
+    [self applyQuery:[query substringToIndex:last.location]];
+  } else {
+    if ((key >= 0xf700 && key <= 0xf8ff) || [NSCharacterSet.controlCharacterSet characterIsMember:key]) return NO;
+    [self applyQuery:[(query ?: @"") stringByAppendingString:chars]];
+  }
+  return YES;
+}
+@end
+
+@interface SystrayApplication : NSApplication
+@end
+
+@implementation SystrayApplication
+- (NSEvent *)nextEventMatchingMask:(NSEventMask)mask untilDate:(NSDate *)date
+                            inMode:(NSRunLoopMode)mode dequeue:(BOOL)dequeue {
+  NSEvent *event;
+  do {
+    event = [super nextEventMatchingMask:mask untilDate:date inMode:mode dequeue:dequeue];
+  } while (dequeue && event.type == NSEventTypeKeyDown && [mode isEqualToString:NSEventTrackingRunLoopMode]
+           && [activeSubmenu handleSearchKey:event]);
+  return event;
+}
+@end
+
 @interface SystrayAppDelegate: NSObject <NSApplicationDelegate, NSMenuDelegate>
   - (void) add_or_update_menu_item:(MenuItem*) item;
   - (IBAction)menuHandler:(id)sender;
@@ -222,7 +342,13 @@ withShortcutMods: (unsigned int)theShortcutMods
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
+  activeSubmenu = nil;
   systray_menu_will_open();
+}
+
+- (void)set_searchable:(NSArray<NSNumber *> *)args {
+  SystrayMenuItem *item = (SystrayMenuItem *)find_menu_item(menu, args[0]);
+  item.searchable = args[1].boolValue;
 }
 
 - (void)add_or_update_menu_item:(MenuItem *)item {
@@ -235,18 +361,19 @@ withShortcutMods: (unsigned int)theShortcutMods
     } else {
       theMenu = [[NSMenu alloc] init];
       [theMenu setAutoenablesItems:NO];
+      theMenu.delegate = (SystrayMenuItem *)parentItem;
       [parentItem setSubmenu:theMenu];
     }
   }
 
-  NSMenuItem *menuItem = find_menu_item(theMenu, item->menuId);
+  SystrayMenuItem *menuItem = (SystrayMenuItem *)find_menu_item(theMenu, item->menuId);
   if (menuItem == NULL) {
-    menuItem = [theMenu addItemWithTitle:item->title
-                               action:@selector(menuHandler:)
-                        keyEquivalent:@""];
+    menuItem = [[SystrayMenuItem alloc] initWithTitle:item->title action:@selector(menuHandler:) keyEquivalent:@""];
     [menuItem setRepresentedObject:item->menuId];
+    [theMenu addItem:menuItem];
   }
   [menuItem setTitle:item->title];
+  [menuItem updateVisibility];
   [menuItem setTag:[item->menuId integerValue]];
   [menuItem setTarget:self];
   [menuItem setToolTip:item->tooltip];
@@ -298,10 +425,9 @@ NSMenuItem *find_menu_item(NSMenu *ourMenu, NSNumber *menuId) {
 
 - (void) hide_menu_item:(NSNumber*) menuId
 {
-  NSMenuItem* menuItem = find_menu_item(menu, menuId);
-  if (menuItem != NULL) {
-    [menuItem setHidden:TRUE];
-  }
+  SystrayMenuItem *item = (SystrayMenuItem *)find_menu_item(menu, menuId);
+  item.hiddenByApp = YES;
+  [item updateVisibility];
 }
 
 - (void) setMenuItemIcon:(NSArray*)imageAndMenuId {
@@ -326,6 +452,7 @@ NSMenuItem *find_menu_item(NSMenu *ourMenu, NSNumber *menuId) {
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
+  activeSubmenu = nil;
   // Defer the detach so we don't pull the menu out from under AppKit
   // while it is still tearing the menu down.
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -335,10 +462,9 @@ NSMenuItem *find_menu_item(NSMenu *ourMenu, NSNumber *menuId) {
 
 - (void) show_menu_item:(NSNumber*) menuId
 {
-  NSMenuItem* menuItem = find_menu_item(menu, menuId);
-  if (menuItem != NULL) {
-    [menuItem setHidden:FALSE];
-  }
+  SystrayMenuItem *item = (SystrayMenuItem *)find_menu_item(menu, menuId);
+  item.hiddenByApp = NO;
+  [item updateVisibility];
 }
 
 - (void) remove_menu_item:(NSNumber*) menuId
@@ -388,7 +514,7 @@ void registerSystray(void) {
   }
 
   owner = [[SystrayAppDelegate alloc] init];
-  [[NSApplication sharedApplication] setDelegate:owner];
+  [[SystrayApplication sharedApplication] setDelegate:owner];
 
   // A workaround to avoid crashing on macOS versions before Catalina. Somehow
   // SIGSEGV would happen inside AppKit if [NSApp run] is called from a
@@ -478,6 +604,16 @@ void add_or_update_menu_item(int menuId, int parentMenuId, char* title, char* to
 void add_separator(int menuId, int parentId) {
   NSNumber *pId = [NSNumber numberWithInt:parentId];
   runInMainThread(@selector(add_separator:), (id)pId);
+}
+
+void set_searchable(int menuId, bool enabled) {
+  @autoreleasepool {
+    if (enabled && ![NSApp isKindOfClass:[SystrayApplication class]]) {
+      NSLog(@"systray: submenu search requires systray to own the application event loop");
+      return;
+    }
+    runInMainThread(@selector(set_searchable:), @[@(menuId), @(enabled)]);
+  }
 }
 
 void hide_menu_item(int menuId) {

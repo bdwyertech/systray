@@ -37,6 +37,23 @@ func onExit() {
 }
 ```
 
+### Searchable submenus on macOS
+
+When `systray.Run` owns the application event loop, call `SetSearchable(true)`
+on a parent item to filter its submenu by typing:
+
+```go
+profiles := systray.AddMenuItem("Profiles", "")
+profiles.SetSearchable(true)
+profiles.AddSubMenuItem("Development", "")
+profiles.AddSubMenuItem("Production", "")
+```
+
+Type a case-insensitive Go regular expression, such as `^prod`. Backspace
+edits the query, Escape clears it, and closing the submenu resets it. Use
+the arrow keys and Return to select a match. Other platforms keep their
+normal menu behavior. Search is not available with `RunWithExternalLoop`.
+
 ### Running in a Fyne app
 
 This repository is designed to allow any toolkit to integrate system tray without any additional dependencies.

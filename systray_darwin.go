@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
+	"runtime/cgo"
 	"strings"
 	"unsafe"
 )
@@ -111,6 +113,33 @@ func (item *MenuItem) SetTemplateIcon(templateIconBytes []byte, regularIconBytes
 // This is only supported on macOS.
 func SetRemovalAllowed(allowed bool) {
 	C.setRemovalAllowed((C.bool)(allowed))
+}
+
+// SetSearchable enables case-insensitive regular expression filtering of this
+// item's submenu while typing. Only supported on macOS with Run.
+func (item *MenuItem) SetSearchable(enabled bool) {
+	C.set_searchable(C.int(item.id), C.bool(enabled))
+}
+
+// Compile once per edit, using Go's linear-time matcher on the menu thread.
+//
+//export systray_compile_filter
+func systray_compile_filter(pattern *C.char) C.uintptr_t {
+	re, err := regexp.Compile("(?i)" + C.GoString(pattern))
+	if err != nil {
+		return 0 // AppKit displays the incomplete expression as invalid.
+	}
+	return C.uintptr_t(cgo.NewHandle(re))
+}
+
+//export systray_filter_matches
+func systray_filter_matches(filter C.uintptr_t, title *C.char) C.bool {
+	return C.bool(cgo.Handle(filter).Value().(*regexp.Regexp).MatchString(C.GoString(title)))
+}
+
+//export systray_release_filter
+func systray_release_filter(filter C.uintptr_t) {
+	cgo.Handle(filter).Delete()
 }
 
 func registerSystray() {

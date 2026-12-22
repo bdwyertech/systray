@@ -545,6 +545,10 @@ func (t *winTray) convertToSubMenu(menuItemId uint32) (windows.Handle, error) {
 func SetRemovalAllowed(allowed bool) {
 }
 
+// SetSearchable is only supported on macOS with Run.
+func (item *MenuItem) SetSearchable(enabled bool) {
+}
+
 // winKeyNames maps the platform neutral key names used by SetShortcut to the names
 // that are commonly presented in Windows menus.
 var winKeyNames = map[string]string{
